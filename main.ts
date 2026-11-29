@@ -115,17 +115,25 @@ function sliceOf(ep) {
   return rank;
 }
 const SLICE_GOAL = sliceOf([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+const POP8 = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POP8[i] = POP8[i >> 1] + (i & 1);
+const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 function permRank(p, n) {
-  let rank = 0;
-  for (let i = 0; i < n; i++) { let c = 0; for (let j = i + 1; j < n; j++) if (p[j] < p[i]) c++; rank = rank * (n - i) + c; }
+  let rank = 0, mask = 0;
+  for (let i = 0; i < n; i++) {
+    const v = p[i];
+    rank = rank * (n - i) + (v - POP8[mask & ((1 << v) - 1)]);
+    mask |= 1 << v;
+  }
   return rank;
 }
 function permUnrank(rank, n) {
-  const p = new Int8Array(n), used = new Int8Array(n);
+  const p = new Int8Array(n);
+  let mask = 0;
   for (let i = 0; i < n; i++) {
-    let f = 1; for (let k = 2; k <= n - 1 - i; k++) f *= k;
+    const f = FACT[n - 1 - i];
     let c = (rank / f) | 0; rank -= c * f;
-    for (let j = 0; j < n; j++) if (!used[j]) { if (c === 0) { p[i] = j; used[j] = 1; break; } c--; }
+    for (let j = 0; j < n; j++) if (!(mask & (1 << j))) { if (c === 0) { p[i] = j; mask |= 1 << j; break; } c--; }
   }
   return p;
 }
@@ -250,14 +258,23 @@ function phase2LB(cP, eP, sP) {
   return a > b ? a : b;
 }
 
+const tmpCp = new Int8Array(8), tmpCo = new Int8Array(8), tmpEp = new Int8Array(12), tmpEo = new Int8Array(12);
+function applyInPlace(c, face, power) {
+  for (let q = 0; q < power; q++) {
+    tmpCp.set(c.cp); tmpCo.set(c.co); tmpEp.set(c.ep); tmpEo.set(c.eo);
+    for (let i = 0; i < 8; i++) { c.cp[i] = tmpCp[moveCp[face][i]]; c.co[i] = (tmpCo[moveCp[face][i]] + moveCo[face][i]) % 3; }
+    for (let i = 0; i < 12; i++) { c.ep[i] = tmpEp[moveEp[face][i]]; c.eo[i] = (tmpEo[moveEp[face][i]] + moveEo[face][i]) % 2; }
+  }
+}
+
 const p1Path = new Int8Array(16);
 p1Path.len = 0;
 // Scratch rows indexed by remaining depth, so ordering children by lower bound
 // allocates nothing inside the search.
 const s1Lb = new Int8Array(17 * 18), s1M = new Int8Array(17 * 18);
 const s1Tw = new Int32Array(17 * 18), s1Fl = new Int32Array(17 * 18), s1Sl = new Int32Array(17 * 18);
-function phase1DFS(twist, flip, slice, depth, prevFace, budget, onGoal) {
-  if (budget.nodes <= 0) return false;
+function phase1DFS(twist, flip, slice, depth, prevFace, budget, onGoal, cube) {
+  if (budget.nodes <= budget.floor) return false;
   budget.nodes--;
   if (depth === 0) {
     if (twist === 0 && flip === 0 && slice === SLICE_GOAL) return onGoal();
@@ -288,11 +305,14 @@ function phase1DFS(twist, flip, slice, depth, prevFace, budget, onGoal) {
   }
   for (let i = 0; i < n; i++) {
     const m = s1M[base + i];
+    const face = (m / 3) | 0, power = (m % 3) + 1;
     p1Path[p1Path.len++] = m;
-    const stop = phase1DFS(s1Tw[base + i], s1Fl[base + i], s1Sl[base + i], depth - 1, (m / 3) | 0, budget, onGoal);
+    applyInPlace(cube, face, power);
+    const stop = phase1DFS(s1Tw[base + i], s1Fl[base + i], s1Sl[base + i], depth - 1, face, budget, onGoal, cube);
+    applyInPlace(cube, face, (4 - power) % 4);
     p1Path.len--;
     if (stop) return true;
-    if (budget.nodes <= 0) return false;
+    if (budget.nodes <= budget.floor) return false;
   }
   return false;
 }
@@ -302,7 +322,7 @@ p2Path.len = 0;
 const s2Lb = new Int8Array(25 * 10), s2M = new Int8Array(25 * 10);
 const s2C = new Int32Array(25 * 10), s2E = new Int32Array(25 * 10), s2S = new Int32Array(25 * 10);
 function phase2DFS(cP, eP, sP, depth, prevFace, budget) {
-  if (budget.nodes <= 0 || budget.capLeft <= 0) return false;
+  if (budget.nodes <= budget.floor || budget.capLeft <= 0) return false;
   budget.nodes--; budget.capLeft--;
   if (depth === 0) return cP === 0 && eP === 0 && sP === 0;
   if (phase2LB(cP, eP, sP) > depth) return false;
@@ -331,9 +351,54 @@ function phase2DFS(cP, eP, sP, depth, prevFace, budget) {
     p2Path[p2Path.len++] = m;
     if (phase2DFS(s2C[base + i], s2E[base + i], s2S[base + i], depth - 1, (m / 3) | 0, budget)) return true;
     p2Path.len--;
-    if (budget.nodes <= 0 || budget.capLeft <= 0) return false;
+    if (budget.nodes <= budget.floor || budget.capLeft <= 0) return false;
   }
   return false;
+}
+
+// Find any phase-2 solution of at most limit moves in one DFS (goal test at
+// entry), cheaper than proving optimality depth by depth.
+function phase2FindDFS(cP, eP, sP, depth, prevFace, budget) {
+  if (cP === 0 && eP === 0 && sP === 0) return true;
+  if (budget.nodes <= budget.floor || budget.capLeft <= 0) return false;
+  budget.nodes--; budget.capLeft--;
+  if (depth === 0) return false;
+  if (phase2LB(cP, eP, sP) > depth) return false;
+  const base = depth * 10;
+  let n = 0;
+  for (const m of P2MOVES) {
+    const face = (m / 3) | 0;
+    if (face === prevFace) continue;
+    if (prevFace >= 0 && AXIS[face] === AXIS[prevFace] && ORDER[face] < ORDER[prevFace]) continue;
+    const nc = cPermMove[cP * 18 + m], ne = ePermMove[eP * 18 + m], ns = sPermMove[sP * 18 + m];
+    const lb = phase2LB(nc, ne, ns);
+    if (lb > depth - 1) continue;
+    s2Lb[base + n] = lb; s2M[base + n] = m; s2C[base + n] = nc; s2E[base + n] = ne; s2S[base + n] = ns; n++;
+  }
+  for (let i = 1; i < n; i++) {
+    const lb = s2Lb[base + i], m = s2M[base + i], c = s2C[base + i], e = s2E[base + i], s = s2S[base + i];
+    let j = i - 1;
+    while (j >= 0 && s2Lb[base + j] > lb) {
+      s2Lb[base + j + 1] = s2Lb[base + j]; s2M[base + j + 1] = s2M[base + j];
+      s2C[base + j + 1] = s2C[base + j]; s2E[base + j + 1] = s2E[base + j]; s2S[base + j + 1] = s2S[base + j]; j--;
+    }
+    s2Lb[base + j + 1] = lb; s2M[base + j + 1] = m; s2C[base + j + 1] = c; s2E[base + j + 1] = e; s2S[base + j + 1] = s;
+  }
+  for (let i = 0; i < n; i++) {
+    const m = s2M[base + i];
+    p2Path[p2Path.len++] = m;
+    if (phase2FindDFS(s2C[base + i], s2E[base + i], s2S[base + i], depth - 1, (m / 3) | 0, budget)) return true;
+    p2Path.len--;
+    if (budget.nodes <= budget.floor || budget.capLeft <= 0) return false;
+  }
+  return false;
+}
+
+function phase2Find(cP, eP, sP, limit, budget, cap) {
+  budget.capLeft = cap;
+  p2Path.len = 0;
+  if (phase2FindDFS(cP, eP, sP, limit, -1, budget)) return Array.from(p2Path.subarray(0, p2Path.len));
+  return null;
 }
 
 function phase2Solve(cP, eP, sP, maxDepth, budget, cap) {
@@ -342,7 +407,7 @@ function phase2Solve(cP, eP, sP, maxDepth, budget, cap) {
   for (let d = lb; d <= maxDepth; d++) {
     p2Path.len = 0;
     if (phase2DFS(cP, eP, sP, d, -1, budget)) return Array.from(p2Path.subarray(0, p2Path.len));
-    if (budget.nodes <= 0 || budget.capLeft <= 0) return null;
+    if (budget.nodes <= budget.floor || budget.capLeft <= 0) return null;
   }
   return null;
 }
@@ -367,46 +432,57 @@ function phase2Coords(mid) {
   ];
 }
 
+function cloneCube(c) {
+  return { cp: Int8Array.from(c.cp), co: Int8Array.from(c.co), ep: Int8Array.from(c.ep), eo: Int8Array.from(c.eo) };
+}
+
 // A quick incumbent for one view: first phase-1 candidates, optimal phase 2.
 function quickView(cube, budget) {
   const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep);
   const lb1 = phase1LB(twist, flip, slice);
+  const work = cloneCube(cube);
   let best = null, seen = 0;
   for (let d1 = lb1; d1 <= 12 && !best; d1++) {
     p1Path.len = 0;
     phase1DFS(twist, flip, slice, d1, -1, budget, () => {
       seen++;
       const p1 = Array.from(p1Path.subarray(0, p1Path.len));
-      const [cP, eP, sP] = phase2Coords(applyMoves(cube, p1));
-      const p2 = phase2Solve(cP, eP, sP, 20, budget, 400000);
+      const [cP, eP, sP] = phase2Coords(work);
+      const p2 = phase2Solve(cP, eP, sP, 20, budget, 120000);
       if (p2) { best = mergeBoundary(p1, p2); return true; }
-      return seen >= 40;
-    });
-    if (budget.nodes <= 0) break;
+      return seen >= 20;
+    }, work);
+    if (budget.nodes <= budget.floor) break;
   }
   return best;
 }
 
-// Search one view for a solution of at most T moves.
-function searchTarget(cube, T, budget) {
-  const twist = twistOf(cube.co), flip = flipOf(cube.eo), slice = sliceOf(cube.ep);
-  const lb1 = phase1LB(twist, flip, slice);
+// Search one view for a solution of at most T moves, spending at most
+// `slice` nodes of the shared budget.
+function searchTarget(cube, T, budget, slice) {
+  const twist = twistOf(cube.co), flip = flipOf(cube.eo), sliceCoord = sliceOf(cube.ep);
+  const lb1 = phase1LB(twist, flip, sliceCoord);
+  const work = cloneCube(cube);
+  budget.floor = Math.max(0, budget.nodes - slice);
   let found = null;
   for (let d1 = lb1; d1 <= Math.min(12, T) && !found; d1++) {
     p1Path.len = 0;
-    phase1DFS(twist, flip, slice, d1, -1, budget, () => {
+    let evaluated = 0;
+    phase1DFS(twist, flip, sliceCoord, d1, -1, budget, () => {
+      if (++evaluated > 500) return true;
       const p1 = Array.from(p1Path.subarray(0, p1Path.len));
-      const [cP, eP, sP] = phase2Coords(applyMoves(cube, p1));
+      const [cP, eP, sP] = phase2Coords(work);
       if (d1 + phase2LB(cP, eP, sP) > T + 1) return false;
-      const p2 = phase2Solve(cP, eP, sP, T - d1 + 1, budget, 60000);
+      const p2 = phase2Find(cP, eP, sP, T - d1 + 1, budget, 12000);
       if (p2) {
         const total = mergeBoundary(p1, p2);
         if (total.length <= T) { found = total; return true; }
       }
       return false;
-    });
-    if (budget.nodes <= 0) break;
+    }, work);
+    if (budget.nodes <= budget.floor) break;
   }
+  budget.floor = 0;
   return found;
 }
 
@@ -463,38 +539,46 @@ function buildViews(s) {
     views.push({ cube: vc, back: (moves) => moves.map((m) => faceBack[(m / 3) | 0] * 3 + (m % 3)) });
     views.push({
       cube: invCubie(vc),
-      back: (moves) => moves.slice().reverse().map((m) => faceBack[(m / 3) | 0] * 3 + ((3 - (m % 3)) % 3)),
+      back: (moves) => moves.slice().reverse().map((m) => faceBack[(m / 3) | 0] * 3 + ((2 - (m % 3) + 3) % 3)),
     });
   }
   return views;
 }
 
-const BUDGET_PER_CUBE = 14000000;
+const BUDGET_PER_CUBE = 2000000;
 function solveCube(s) {
   const cube = cubieFromFacelets(s);
   if (isSolved(cube)) return [];
   const views = buildViews(s);
-  const budget = { nodes: BUDGET_PER_CUBE, capLeft: 0 };
+  const budget = { nodes: BUDGET_PER_CUBE, capLeft: 0, floor: 0 };
   let best = null;
   let lbTotal = 0;
   for (const v of views) {
     const lb = phase1LB(twistOf(v.cube.co), flipOf(v.cube.eo), sliceOf(v.cube.ep));
     if (lb > lbTotal) lbTotal = lb;
   }
-  for (const v of views) {
+  const verified = (moves) => moves && isSolved(applyMoves(cube, moves));
+  const quickLen = views.map(() => 99);
+  views.forEach((v, i) => {
     const q = quickView(v.cube, budget);
     if (q) {
       const mapped = v.back(q);
-      if (!best || mapped.length < best.length) best = mapped;
+      if (verified(mapped)) {
+        quickLen[i] = mapped.length;
+        if (!best || mapped.length < best.length) best = mapped;
+      }
     }
-    if (budget.nodes <= 0) break;
-  }
-  if (!best) return quickView(cube, { nodes: 60000000, capLeft: 0 }) ?? [];
+  });
+  if (!best) return quickView(cube, { nodes: 60000000, capLeft: 0, floor: 0 }) ?? [];
+  const orderedViews = views.map((v, i) => [quickLen[i], v]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
   for (let T = best.length - 1; T >= lbTotal && budget.nodes > 0; T--) {
     let found = null;
-    for (const v of views) {
-      const r = searchTarget(v.cube, T, budget);
-      if (r) { found = v.back(r); break; }
+    for (const v of orderedViews) {
+      const r = searchTarget(v.cube, T, budget, 180000);
+      if (r) {
+        const mapped = v.back(r);
+        if (verified(mapped)) { found = mapped; break; }
+      }
       if (budget.nodes <= 0) break;
     }
     if (!found) break;
